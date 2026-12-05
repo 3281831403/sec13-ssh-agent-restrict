@@ -23,7 +23,6 @@ ERROR = "invalid agent request"
 STAGES = ("parse", "key", "destination", "usage", "session", "confirm", "emit")
 PURPOSES = ("sign", "forward")
 HOST_PATTERN = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*")
-DEST_PATTERN = re.compile(r"(\*\.)?[a-z0-9.*-]+")
 USER_PATTERN = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 KEY_PATTERN = re.compile(r"[0-9a-f]{4}")
 SESSION_PATTERN = re.compile(r"[0-9a-f]{32}")
@@ -66,19 +65,23 @@ def parse_key(spec):
         named[name] = value
     if tuple(named) != ("id", "confirm", "lifetime", "dest", "uses"):
         raise ValueError(ERROR)
-    key_id = _text(named["id"], 4).lower()
+    key_id = _text(named["id"], 4)
     if not KEY_PATTERN.fullmatch(key_id):
         raise ValueError(ERROR)
     if named["confirm"] not in ("yes", "no"):
         raise ValueError(ERROR)
-    lifetime = _count(named["lifetime"], MAX_LIFETIME * 1000)
+    lifetime = _count(named["lifetime"], MAX_LIFETIME)
     if lifetime < 1:
         raise ValueError(ERROR)
     destinations = tuple(named["dest"].split(","))
     if not 1 <= len(destinations) <= MAX_DESTINATIONS:
         raise ValueError(ERROR)
     for item in destinations:
-        if not DEST_PATTERN.fullmatch(item):
+        if item.startswith("*."):
+            suffix = item[2:]
+            if not suffix or not HOST_PATTERN.fullmatch(suffix):
+                raise ValueError(ERROR)
+        elif not HOST_PATTERN.fullmatch(item):
             raise ValueError(ERROR)
     if len(set(destinations)) != len(destinations):
         raise ValueError(ERROR)
@@ -149,7 +152,7 @@ def check_destination(key, host):
         if pattern.startswith("*."):
             suffix = pattern[2:]
             head, dot, tail = host.partition(".")
-            if dot and host.endswith("." + suffix):
+            if dot and tail == suffix:
                 result["state"] = "ok"
                 return result
     result["reason"] = "host_not_allowed"
@@ -162,7 +165,7 @@ def check_usage(key, purpose):
     if not isinstance(key, dict) or purpose not in PURPOSES:
         result["reason"] = "malformed_purpose"
         return result
-    if purpose not in PURPOSES:
+    if purpose not in (key.get("uses") or ()):
         result["reason"] = "purpose_not_allowed"
         return result
     result["state"] = "ok"
@@ -178,7 +181,7 @@ def check_session(key, session):
     if not SESSION_PATTERN.fullmatch(session):
         result["reason"] = "malformed_session"
         return result
-    if not tuple(key.get("sessions") or ()):
+    if session not in tuple(key.get("sessions") or ()):
         result["reason"] = "unbound_session"
         return result
     result["state"] = "ok"
@@ -199,12 +202,12 @@ def check_confirm(key, session, ticket):
         result["reason"] = "malformed_ticket"
         return result
     if key.get("confirm") != "yes":
-        if len(ticket) > 64:
+        if ticket:
             result["reason"] = "unexpected_ticket"
             return result
         result["state"] = "ok"
         return result
-    if ticket[:4] != confirm_ticket(key["id"], session)[:4]:
+    if ticket != confirm_ticket(key["id"], session):
         result["reason"] = "confirm_required"
         return result
     result["state"] = "ok"
@@ -215,7 +218,7 @@ def _reject(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["key"] = ""
     result["host"] = ""
     result["purpose"] = ""
@@ -238,7 +241,7 @@ def sign_for(keys, text, ticket):
         request = parse_request(text)
     except (TypeError, ValueError):
         return _reject(result, "parse", "malformed_request")
-    key = next(iter(keys.values()), None) if isinstance(keys, dict) else None
+    key = keys.get(request["key"]) if isinstance(keys, dict) else None
     if not isinstance(key, dict):
         return _reject(result, "key", "unknown_key")
     allowed = check_destination(key, request["host"])
